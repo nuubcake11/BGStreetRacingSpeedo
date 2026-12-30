@@ -1,6 +1,7 @@
 #[path = "editor.rs"]
 mod editor;
 use super::{Canvas, Rgb};
+use crate::telemetry::{Gauges, Instruments, sails_or_flies};
 
 use std::{sync::Mutex, time::Instant};
 const STYLES: [&str; 4] = ["BG_Standard", "BG_Pulse", "BG_Frost", "BG_Apex"];
@@ -128,49 +129,56 @@ fn render(
     boost: f32,
     unit: &str,
     pal: &Palette,
+    show: Gauges,
 ) {
     buf.fill(0);
     let c = &mut Canvas::new(buf, dims.0 as i32, dims.1 as i32);
     c.scale = dims.0 as f32 / W as f32;
     let p = (300., 173.);
-    c.disc(p, 169., |c, x, y, _, _, d| {
-        c.over(x, y, INK, 0.43 * ((169. - d) / 30.).clamp(0., 1.))
-    });
-    for i in 0..=20 {
-        let a = 150. + 12. * i as f32;
-        if i >= 15 && i < 20 {
-            for j in 0..12 {
-                spoke(c, p, a + j as f32, 147., 162., 1.48, pal.accent, 0.52);
+    if show.rpm() {
+        c.disc(p, 169., |c, x, y, _, _, d| {
+            c.over(x, y, INK, 0.43 * ((169. - d) / 30.).clamp(0., 1.))
+        });
+        for i in 0..=20 {
+            let a = 150. + 12. * i as f32;
+            if i >= 15 && i < 20 {
+                for j in 0..12 {
+                    spoke(c, p, a + j as f32, 147., 162., 1.48, pal.accent, 0.52);
+                }
+            }
+            let major = i % 2 == 0;
+            let r = if major { 135. } else { 146. };
+            spoke(c, p, a, r, 160., 4., pal.main, 0.13);
+            spoke(
+                c,
+                p,
+                a,
+                r,
+                160.,
+                if major { 1.95 } else { 1. },
+                pal.main,
+                1.,
+            );
+            if major {
+                let (s, t) = a.to_radians().sin_cos();
+                c.text(
+                    &[(&(i / 2).to_string(), pal.main)],
+                    p.0 + 111. * t,
+                    p.1 + 111. * s - 9.,
+                    1.32,
+                    0.,
+                );
             }
         }
-        let major = i % 2 == 0;
-        let r = if major { 135. } else { 146. };
-        spoke(c, p, a, r, 160., 4., pal.main, 0.13);
-        spoke(
-            c,
-            p,
-            a,
-            r,
-            160.,
-            if major { 1.95 } else { 1. },
-            pal.main,
-            1.,
-        );
-        if major {
-            let (s, t) = a.to_radians().sin_cos();
-            c.text(
-                &[(&(i / 2).to_string(), pal.main)],
-                p.0 + 111. * t,
-                p.1 + 111. * s - 9.,
-                1.32,
-                0.,
-            );
-        }
+        c.text(&[("RPM", pal.main)], 300., 102., 1., 0.);
+        c.text(&[("x1000", pal.main)], 300., 120., 0.72, 0.);
+        needle(c, p, 150. + rpm * 0.024, 154., 5., pal.accent);
+    } else {
+        c.rrect((218., 232.), (382., 339.), 14., INK, 0.43, None);
     }
-    c.text(&[("RPM", pal.main)], 300., 102., 1., 0.);
-    c.text(&[("x1000", pal.main)], 300., 120., 0.72, 0.);
-    needle(c, p, 150. + rpm * 0.024, 154., 5., pal.accent);
-    c.text(&[(gear, pal.accent)], 300., 200., 2.15, 0.);
+    if show.road() {
+        c.text(&[(gear, pal.accent)], 300., 200., 2.15, 0.);
+    }
     c.rrect((226., 240.), (374., 308.), 10., pal.detail, 0.32, None);
     c.rrect((230., 244.), (370., 304.), 7., pal.detail, 0.98, None);
     for (i, b) in format!("{:03}", speed.min(999)).bytes().enumerate() {
@@ -202,6 +210,9 @@ fn render(
         }
     }
     c.text(&[(unit, pal.main)], 300., 315., 1.16, 0.);
+    if !show.road() {
+        return;
+    }
     for (y, label, value) in [(103., "N2O", nos), (254., "BOOST", boost)] {
         let q = (67., y);
         c.disc(q, 64., |c, x, y, _, _, d| {
@@ -365,20 +376,41 @@ impl SpeedoCanvas {
         let changed = dt >= 0.015 || self.previous != Some(l) || self.size != (sw, sh);
         if changed {
             let live = if !l.edit || crate::read_mem::<u8>(base + 0x856_87f7) == Some(1) {
-                crate::telemetry::instruments(base).and_then(|(car, gear, rpm, gas, veh)| {
+                crate::telemetry::instruments(base).and_then(|i| {
                     let speed =
                         crate::read_mem::<f32>(base + 0x9e2_a960).filter(|v| v.is_finite())?;
                     let nos = crate::read_mem::<f32>(base + 0x74d_fc8c)
                         .filter(|v| v.is_finite())
                         .unwrap_or(0.)
                         .clamp(0., 1.);
-                    Some((car, gear, rpm, gas, speed, nos, veh))
+                    Some((i, speed, nos))
                 })
             } else {
                 None
             };
-            let (car, gear, rpm, gas, speed, nos, veh) =
-                live.or_else(|| l.edit.then(|| (u32::MAX, "N".into(), 0., 0., 0., 0., 0)))?;
+            let (now_in, speed, nos) = live.or_else(|| {
+                l.edit.then(|| {
+                    let parked = Instruments {
+                        id: u32::MAX,
+                        gear: "N".into(),
+                        rpm: 0.,
+                        gas: 0.,
+                        veh: 0,
+                        kind: None,
+                        show: Gauges::All,
+                    };
+                    (parked, 0., 0.)
+                })
+            })?;
+            let Instruments {
+                id: car,
+                gear,
+                rpm,
+                gas,
+                veh,
+                kind,
+                show,
+            } = now_in;
             if self.car != Some(car) || dt > 0.5 {
                 self.rpm = rpm;
                 self.boost = 0.;
@@ -387,6 +419,11 @@ impl SpeedoCanvas {
             }
             if self.car != Some(car) {
                 self.input = BoostInput::default();
+                if veh != 0 {
+                    crate::log(&format!(
+                        "bgstreesracingspeedo: vehicle type {kind:?}, gauges {show:?}"
+                    ));
+                }
             }
             self.car = Some(car);
             let gas = self.input.target(W_DOWN.load(Ordering::Relaxed), gas);
@@ -404,17 +441,19 @@ impl SpeedoCanvas {
             paint(
                 &mut self.buf,
                 dims,
-                l.speed(speed),
+                l.speed(speed, kind),
                 &gear,
                 self.rpm,
                 nos,
                 self.boost,
-                if l.mph { "MPH" } else { "KM/H" },
+                l.unit(kind).0,
                 &l.palette(),
+                show,
             );
 
             let enabled = l.tracking;
             let spin = enabled
+                && show.road()
                 && veh != 0
                 && gas > 0.05
                 && speed.abs() < 16.67
@@ -471,6 +510,7 @@ fn street_preview() {
         0.69,
         "KM/H",
         &DEFAULT.palette(),
+        Gauges::All,
     );
     std::fs::write("target/preview.rgba", buf).unwrap();
     let b = pressure(0., 1., 0.24);
@@ -484,6 +524,8 @@ pub(crate) struct Layout {
     zoom: i32,
     above: bool,
     tracking: bool,
+    /// Knots in boats and aircraft, whatever `mph` says.
+    knots: bool,
     other: (i32, i32, i32),
     edit: bool,
     hidden: bool,
@@ -511,6 +553,7 @@ const DEFAULT: Layout = Layout {
     zoom: 100,
     above: false,
     tracking: true,
+    knots: false,
     other: (500, 500, 100),
     edit: false,
     hidden: false,
@@ -523,7 +566,7 @@ const DEFAULT: Layout = Layout {
     device: Device::Keyboard,
 };
 /// Settings Tab steps through; `Layout::focus` is one of them.
-const ROWS: i32 = 12;
+const ROWS: i32 = 13;
 static LAYOUT: Mutex<Layout> = Mutex::new(DEFAULT);
 pub(crate) fn layout() -> Layout {
     *LAYOUT.lock().unwrap_or_else(|e| e.into_inner())
@@ -553,16 +596,17 @@ impl Layout {
             5 => self.position(dir > 0),
             6 => self.tracking = dir > 0,
             4 => self.y = (self.y + delta).clamp(0, 1000),
-            7 => self.slot = (self.slot as i32 + dir).rem_euclid(SLOTS.len() as i32) as usize,
-            8..=10 => {
+            7 => self.knots = dir > 0,
+            8 => self.slot = (self.slot as i32 + dir).rem_euclid(SLOTS.len() as i32) as usize,
+            9..=11 => {
                 let (h, s, v) = self.color();
                 self.set_color(match self.focus {
-                    8 => ((h + delta).rem_euclid(360), s, v),
-                    9 => (h, s + delta, v),
+                    9 => ((h + delta).rem_euclid(360), s, v),
+                    10 => (h, s + delta, v),
                     _ => (h, s, v + delta),
                 });
             }
-            11 => self.reset_colors(),
+            12 => self.reset_colors(),
             _ => {}
         }
     }
@@ -597,8 +641,18 @@ impl Layout {
     fn height(self) -> u32 {
         if self.style == 1 { 204 } else { H }
     }
-    fn speed(self, v: f32) -> u32 {
-        (v.abs() * if self.mph { 2.2369363 } else { 3.6 }).round() as u32
+    /// Label of the unit shown in a vehicle type, and its value for 1 m/s.
+    fn unit(self, kind: Option<u32>) -> (&'static str, f32) {
+        if self.knots && sails_or_flies(kind) {
+            ("KTS", 3600. / 1852.)
+        } else if self.mph {
+            ("MPH", 2.2369363)
+        } else {
+            ("KM/H", 3.6)
+        }
+    }
+    fn speed(self, v: f32, kind: Option<u32>) -> u32 {
+        (v.abs() * self.unit(kind).1).round() as u32
     }
 
     pub(crate) fn rect(self, sw: u32, sh: u32) -> (u32, u32, u32, u32) {
@@ -644,6 +698,7 @@ impl Layout {
                         }
                     }
                     "tracking_control_icon" => l.tracking = value.trim() != "off",
+                    "knots_boats_aircraft" => l.knots = value.trim() == "on",
                     "position" => above = value.trim() == "Above Map",
                     "units" => l.mph = value.trim() == "MPH",
                     key => {
@@ -674,7 +729,7 @@ impl Layout {
         let mut l = self;
         l.position(false);
         let mut out = format!(
-            "x={}\ny={}\nscale={}\nmap_x={}\nmap_y={}\nmap_scale={}\nposition={}\nstyle={}\nunits={}\ntracking_control_icon={}\n",
+            "x={}\ny={}\nscale={}\nmap_x={}\nmap_y={}\nmap_scale={}\nposition={}\nstyle={}\nunits={}\ntracking_control_icon={}\nknots_boats_aircraft={}\n",
             l.x,
             l.y,
             l.zoom,
@@ -684,7 +739,8 @@ impl Layout {
             if self.above { "Above Map" } else { "Standard" },
             STYLES[self.style as usize],
             if self.mph { "MPH" } else { "KM/H" },
-            if self.tracking { "on" } else { "off" }
+            if self.tracking { "on" } else { "off" },
+            if self.knots { "on" } else { "off" }
         );
         for (style, colors) in STYLES.iter().zip(self.colors) {
             for (slot, color) in SLOTS.iter().zip(colors) {
@@ -941,6 +997,7 @@ fn frost(
     boost: f32,
     unit: &str,
     pal: &Palette,
+    show: Gauges,
 ) {
     buf.fill(0);
     let c = &mut Canvas::new(buf, dims.0 as i32, dims.1 as i32);
@@ -949,54 +1006,60 @@ fn frost(
     // Colours beside the main and accent ones follow them.
     let plate = pal.near_main([0.39, 0.76, 1.]);
     let digits = ink_on(plate, pal.near_main([0.025, 0.13, 0.36]));
-    c.disc(p, 151., |c, x, y, _, _, d| {
-        c.over(x, y, INK, 0.26 * ((150. - d) / 32.).clamp(0., 1.))
-    });
-    for i in 0..=20 {
-        let a = 150. + 12. * i as f32;
-        let col = if i >= 16 { pal.accent } else { pal.main };
-        let start = if i % 2 == 0 { 124. } else { 136. };
-        spoke(c, p, a, start - 2., 149., 4.4, col, 0.12);
+    if show.rpm() {
+        c.disc(p, 151., |c, x, y, _, _, d| {
+            c.over(x, y, INK, 0.26 * ((150. - d) / 32.).clamp(0., 1.))
+        });
+        for i in 0..=20 {
+            let a = 150. + 12. * i as f32;
+            let col = if i >= 16 { pal.accent } else { pal.main };
+            let start = if i % 2 == 0 { 124. } else { 136. };
+            spoke(c, p, a, start - 2., 149., 4.4, col, 0.12);
+            spoke(
+                c,
+                p,
+                a,
+                start,
+                147.,
+                if i % 2 == 0 { 2.1 } else { 1.25 },
+                col,
+                1.,
+            );
+            if i % 2 == 0 {
+                let (s, t) = a.to_radians().sin_cos();
+                let x = p.0 + 104. * t;
+                let y = p.1 + 104. * s - 10.;
+                let n = (i / 2).to_string();
+                c.text(&[(&n, INK)], x + 1., y + 1.6, 1.4, 0.);
+                c.text(&[(&n, col)], x, y, 1.4, 0.);
+            }
+        }
+        c.text(&[("RPM", pal.main)], 298., 78., 1., 0.);
+        c.text(&[("x1000", pal.detail)], 298., 95., 0.72, 0.);
+        let a = 150. + rpm * 0.024;
+        for i in 1..=6 {
+            spoke(c, p, a, 0., 134., i as f32 * 1.55, pal.accent, 0.085);
+        }
+        needle(c, p, a, 134., 3.7, pal.near_accent(RED));
         spoke(
             c,
             p,
             a,
-            start,
-            147.,
-            if i % 2 == 0 { 2.1 } else { 1.25 },
-            col,
+            12.,
+            131.,
+            1.1,
+            pal.near_accent([1., 0.55, 0.28]),
             1.,
         );
-        if i % 2 == 0 {
-            let (s, t) = a.to_radians().sin_cos();
-            let x = p.0 + 104. * t;
-            let y = p.1 + 104. * s - 10.;
-            let n = (i / 2).to_string();
-            c.text(&[(&n, INK)], x + 1., y + 1.6, 1.4, 0.);
-            c.text(&[(&n, col)], x, y, 1.4, 0.);
-        }
+        c.disc(p, 13., |c, x, y, _, _, d| {
+            c.over(x, y, pal.accent, (1.5 - (d - 11.).abs()).clamp(0., 1.))
+        });
+    } else {
+        c.rrect((210., 227.), (386., 328.), 14., INK, 0.36, None);
     }
-    c.text(&[("RPM", pal.main)], 298., 78., 1., 0.);
-    c.text(&[("x1000", pal.detail)], 298., 95., 0.72, 0.);
-    let a = 150. + rpm * 0.024;
-    for i in 1..=6 {
-        spoke(c, p, a, 0., 134., i as f32 * 1.55, pal.accent, 0.085);
+    if show.road() {
+        c.text(&[(gear, pal.accent)], 298., 192., 1.95, 0.);
     }
-    needle(c, p, a, 134., 3.7, pal.near_accent(RED));
-    spoke(
-        c,
-        p,
-        a,
-        12.,
-        131.,
-        1.1,
-        pal.near_accent([1., 0.55, 0.28]),
-        1.,
-    );
-    c.disc(p, 13., |c, x, y, _, _, d| {
-        c.over(x, y, pal.accent, (1.5 - (d - 11.).abs()).clamp(0., 1.))
-    });
-    c.text(&[(gear, pal.accent)], 298., 192., 1.95, 0.);
     for i in 1..=5 {
         let q = i as f32 * 1.3;
         c.rrect(
@@ -1012,6 +1075,9 @@ fn frost(
     c.rrect((223., 240.), (373., 290.), 7., pal.detail, 0.45, Some(1.));
     c.text(&[(&speed.to_string(), digits)], 298., 247., 2.55, 0.);
     c.text(&[(unit, pal.main)], 298., 303., 1.13, 0.);
+    if !show.road() {
+        return;
+    }
     for (y, label, value) in [(116., "BOOST", boost), (257., "N2O", nos)] {
         let q = (72., y);
         c.disc(q, 58., |c, x, y, _, _, d| {
@@ -1081,6 +1147,7 @@ fn frost_and_scale() {
                 0.65,
                 "KM/H",
                 &l.palette(),
+                Gauges::All,
             );
             assert!(b.chunks_exact(4).any(|p| p[3] > 200));
             if w == 480 {
@@ -1184,6 +1251,7 @@ fn apex(
     boost: f32,
     unit: &str,
     pal: &Palette,
+    show: Gauges,
 ) {
     buf.fill(0);
     let c = &mut Canvas::new(buf, dims.0 as i32, dims.1 as i32);
@@ -1196,7 +1264,7 @@ fn apex(
     c.ring(p, 111., 168., None, |c, x, y, dx, dy, d| {
         let t = (dy.atan2(dx).to_degrees() - 142.).rem_euclid(360.);
         if t <= 256. {
-            if d >= 114. && d <= 155. {
+            if show.rpm() && d >= 114. && d <= 155. {
                 let col = if t > 195. { pal.accent } else { pal.main };
                 let alpha = if t < rev {
                     0.33 + 0.18 * (d - 114.) / 41.
@@ -1208,71 +1276,75 @@ fn apex(
             if d >= 159. && d <= 165. && (t % 4.5) < 2.35 {
                 c.over(x, y, pal.detail, 0.76);
             }
-            if d <= 114. && d >= 111. && t > 195. && t % 4.5 < 2.6 {
+            if show.rpm() && d <= 114. && d >= 111. && t > 195. && t % 4.5 < 2.6 {
                 c.over(x, y, pal.accent, 0.98);
             }
         } else if d > 159. && d < 164. {
             c.over(x, y, pal.detail, 0.68);
         }
     });
-    for i in 0..=40 {
-        let a = 142. + 6.4 * i as f32;
-        if i % 4 == 0 {
-            let (s, t) = a.to_radians().sin_cos();
-            c.text(
-                &[(&(i / 4).to_string(), pal.detail)],
-                170. + 134. * t,
-                163. + 134. * s,
-                1.02,
-                0.,
-            );
-        } else {
-            spoke(
-                c,
-                p,
-                a,
-                if i % 2 == 0 { 128. } else { 133. },
-                142.,
-                1.,
-                pal.detail,
-                0.93,
-            );
-        }
-    }
-    spoke(
-        c,
-        p,
-        142. + rev,
-        114.,
-        155.,
-        1.7,
-        if rev >= 195. { pal.accent } else { pal.main },
-        1.,
-    );
-    // Upper boost arc and its fixed scale.
-    c.ring(p, 84., 100., None, |c, x, y, dx, dy, d| {
-        let a = dx.atan2(-dy).to_degrees() + 45.;
-        if (0.0..=90.).contains(&a) {
-            if (d - 95.).abs() < 3.8 {
-                c.over(
-                    x,
-                    y,
-                    if a <= 90. * boost {
-                        pal.main
-                    } else {
-                        pal.detail
-                    },
-                    if a <= 90. * boost { 1. } else { 0.2 },
+    if show.rpm() {
+        for i in 0..=40 {
+            let a = 142. + 6.4 * i as f32;
+            if i % 4 == 0 {
+                let (s, t) = a.to_radians().sin_cos();
+                c.text(
+                    &[(&(i / 4).to_string(), pal.detail)],
+                    170. + 134. * t,
+                    163. + 134. * s,
+                    1.02,
+                    0.,
+                );
+            } else {
+                spoke(
+                    c,
+                    p,
+                    a,
+                    if i % 2 == 0 { 128. } else { 133. },
+                    142.,
+                    1.,
+                    pal.detail,
+                    0.93,
                 );
             }
-            if (d - 87.).abs() < 1. {
-                c.over(x, y, pal.detail, 0.95);
-            }
         }
-    });
-    turbo_icon(c, 170., 104., pal.detail);
-    c.text(&[("0", pal.detail)], 101., 113., 0.76, 0.);
-    c.text(&[("1", pal.detail)], 239., 113., 0.76, 0.);
+        spoke(
+            c,
+            p,
+            142. + rev,
+            114.,
+            155.,
+            1.7,
+            if rev >= 195. { pal.accent } else { pal.main },
+            1.,
+        );
+    }
+    if show.road() {
+        // Upper boost arc and its fixed scale.
+        c.ring(p, 84., 100., None, |c, x, y, dx, dy, d| {
+            let a = dx.atan2(-dy).to_degrees() + 45.;
+            if (0.0..=90.).contains(&a) {
+                if (d - 95.).abs() < 3.8 {
+                    c.over(
+                        x,
+                        y,
+                        if a <= 90. * boost {
+                            pal.main
+                        } else {
+                            pal.detail
+                        },
+                        if a <= 90. * boost { 1. } else { 0.2 },
+                    );
+                }
+                if (d - 87.).abs() < 1. {
+                    c.over(x, y, pal.detail, 0.95);
+                }
+            }
+        });
+        turbo_icon(c, 170., 104., pal.detail);
+        c.text(&[("0", pal.detail)], 101., 113., 0.76, 0.);
+        c.text(&[("1", pal.detail)], 239., 113., 0.76, 0.);
+    }
     // Chamfered digital segments.
     for (i, b) in format!("{:03}", speed.min(999)).bytes().enumerate() {
         let mask = [63, 6, 91, 79, 102, 109, 125, 7, 127, 111][(b - 48) as usize];
@@ -1313,6 +1385,9 @@ fn apex(
         }
     }
     c.text(&[(unit, pal.main)], 170., 204., 1.04, 0.);
+    if !show.road() {
+        return;
+    }
     nitro_icon(c, 125., 235., pal);
     for i in 0..12 {
         let x = 138. + 8.15 * i as f32;
@@ -1529,6 +1604,7 @@ fn launch_flash() {
         0.7,
         "KM/H",
         &DEFAULT.palette(),
+        Gauges::All,
     );
     tracking_icon(&mut b, (W, H), DEFAULT);
     for p in b.chunks_exact_mut(4) {
@@ -1549,7 +1625,18 @@ fn wheelspin_indicator_all_styles() {
             3 => apex,
             _ => render,
         };
-        paint(&mut b, dims, 19, "1", 3600., 0.6, 0.7, "KM/H", &l.palette());
+        paint(
+            &mut b,
+            dims,
+            19,
+            "1",
+            3600.,
+            0.6,
+            0.7,
+            "KM/H",
+            &l.palette(),
+            Gauges::All,
+        );
         let before = b.clone();
         tracking_icon(&mut b, dims, l);
         let changed = b
@@ -1613,6 +1700,7 @@ fn colors_reach_every_style() {
                 0.65,
                 "KM/H",
                 &l.palette(),
+                Gauges::All,
             );
             b
         };
@@ -1646,5 +1734,70 @@ fn colors_reach_every_style() {
         std::fs::write(format!("target/color{style}.bgra"), b).unwrap();
         l.reset_colors();
         assert_eq!(draw(l), own);
+    }
+}
+
+#[test]
+fn knots_only_on_water_and_in_the_air() {
+    let mut l = DEFAULT;
+    assert_eq!(l.unit(Some(9)).0, "KM/H");
+    for mph in [false, true] {
+        l.mph = mph;
+        l.knots = true;
+        for kind in [1, 5, 6, 9, 10, 11] {
+            assert_eq!(l.unit(Some(kind)).0, "KTS");
+            assert_eq!(l.speed(51.4444, Some(kind)), 100);
+        }
+        for kind in [None, Some(0), Some(2), Some(7), Some(8)] {
+            assert_eq!(l.unit(kind).0, if mph { "MPH" } else { "KM/H" });
+        }
+        assert_eq!(Layout::parse(&l.encode()), l);
+    }
+    // Settings saved before the option existed.
+    assert!(!Layout::parse("units=MPH\n").knots);
+}
+
+#[test]
+fn gauges_hide_what_a_vehicle_lacks() {
+    for style in 0..STYLES.len() as i32 {
+        let l = Layout { style, ..DEFAULT };
+        let dims = (l.width(), l.height());
+        let draw = |show, gear: &str, rpm, nos, boost| {
+            let mut b = vec![0; (dims.0 * dims.1 * 4) as usize];
+            let paint = match style {
+                1 => editor::pulse,
+                2 => frost,
+                3 => apex,
+                _ => render,
+            };
+            paint(
+                &mut b,
+                dims,
+                118,
+                gear,
+                rpm,
+                nos,
+                boost,
+                "KM/H",
+                &l.palette(),
+                show,
+            );
+            b
+        };
+        let all = draw(Gauges::All, "4", 4500., 0.8, 0.6);
+        let engine = draw(Gauges::Engine, "4", 4500., 0.8, 0.6);
+        let speed = draw(Gauges::Speed, "4", 4500., 0.8, 0.6);
+        assert!(all != engine && engine != speed);
+        assert!(speed.chunks_exact(4).any(|p| p[3] > 200));
+        // A hidden gauge leaves no trace of its value.
+        assert_eq!(engine, draw(Gauges::Engine, "-", 4500., 0., 0.));
+        assert_ne!(engine, draw(Gauges::Engine, "4", 8500., 0.8, 0.6));
+        assert_eq!(speed, draw(Gauges::Speed, "-", 8500., 0., 0.));
+        for (name, mut b) in [("engine", engine), ("speed", speed)] {
+            for p in b.chunks_exact_mut(4) {
+                p.swap(0, 2);
+            }
+            std::fs::write(format!("target/{name}{style}.bgra"), b).unwrap();
+        }
     }
 }

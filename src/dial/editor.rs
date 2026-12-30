@@ -13,13 +13,20 @@ pub(super) fn pulse(
     boost: f32,
     unit: &str,
     pal: &Palette,
+    show: Gauges,
 ) {
     buf.fill(0);
     let c = &mut Canvas::new(buf, dims.0 as i32, dims.1 as i32);
     c.scale = dims.0 as f32 / W as f32;
-    c.rrect((2., 2.), (478., 202.), 20., INK, 0.91, None);
-    c.rrect((2., 2.), (478., 202.), 20., pal.detail, 0.19, Some(1.5));
-    for i in 0..40 {
+    // The panel shrinks to the gauges it holds.
+    let (from, to) = match show {
+        Gauges::All => ((2., 2.), (478., 202.)),
+        Gauges::Engine => ((2., 2.), (478., 158.)),
+        Gauges::Speed => ((2., 50.), (322., 158.)),
+    };
+    c.rrect(from, to, 20., INK, 0.91, None);
+    c.rrect(from, to, 20., pal.detail, 0.19, Some(1.5));
+    for i in 0..if show.rpm() { 40 } else { 0 } {
         let x = 19. + 11. * i as f32;
         let col = if i >= 32 { pal.accent } else { pal.main };
         c.polygon_alpha(
@@ -36,13 +43,18 @@ pub(super) fn pulse(
         0.12,
     );
     c.text(&[(unit, pal.main)], 261., 120., 1.45, 0.);
-    c.text(
-        &[(&format!("{:04} RPM", rpm.round() as u32), MUTED)],
-        288.,
-        75.,
-        1.0,
-        0.,
-    );
+    if show.rpm() {
+        c.text(
+            &[(&format!("{:04} RPM", rpm.round() as u32), MUTED)],
+            288.,
+            75.,
+            1.0,
+            0.,
+        );
+    }
+    if !show.road() {
+        return;
+    }
     c.rrect((352., 61.), (456., 147.), 13., pal.main, 1., None);
     c.text(
         &[(gear, ink_on(pal.main, INK))],
@@ -102,8 +114,8 @@ pub(super) fn compose(out: &mut Vec<u8>, src: &[u8], l: Layout, sw: u32, sh: u32
         3 => AQUA,
         _ => ICE,
     };
-    c.rrect((24., 24.), (404., 523.), 18., PANEL, 0.985, None);
-    c.rrect((24., 24.), (404., 523.), 18., WHITE, 0.17, Some(1.));
+    c.rrect((24., 24.), (404., 576.), 18., PANEL, 0.985, None);
+    c.rrect((24., 24.), (404., 576.), 18., WHITE, 0.17, Some(1.));
     c.rrect((46., 47.), (52., 70.), 3., accent, 1., None);
     c.text(&[("Speedometer", WHITE)], 148., 48., 1.27, 0.);
     let (save, fine) = match l.device {
@@ -122,6 +134,7 @@ pub(super) fn compose(out: &mut Vec<u8>, src: &[u8], l: Layout, sw: u32, sh: u32
         (35., 318.),
         (35., 376.),
         (35., 432.),
+        (35., 485.),
         (427., 84.),
         (427., 138.),
         (427., 198.),
@@ -211,23 +224,28 @@ pub(super) fn compose(out: &mut Vec<u8>, src: &[u8], l: Layout, sw: u32, sh: u32
         );
     }
 
-    c.text(&[("Tracking control icon", WHITE)], 151., 452., 0.83, 0.);
-    for (x, name, on) in [(268., "OFF", !l.tracking), (328., "ON", l.tracking)] {
-        c.rrect(
-            (x, 441.),
-            (x + 54., 476.),
-            7.,
-            if on { accent } else { TRACK },
-            1.,
-            None,
-        );
-        c.text(
-            &[(name, if on { INK } else { WHITE })],
-            x + 27.,
-            452.,
-            0.9,
-            0.,
-        );
+    for (label, middle, y, set) in [
+        ("Tracking control icon", 151., 441., l.tracking),
+        ("Boat/aircraft knots", 141., 494., l.knots),
+    ] {
+        c.text(&[(label, WHITE)], middle, y + 11., 0.83, 0.);
+        for (x, name, on) in [(268., "OFF", !set), (328., "ON", set)] {
+            c.rrect(
+                (x, y),
+                (x + 54., y + 35.),
+                7.,
+                if on { accent } else { TRACK },
+                1.,
+                None,
+            );
+            c.text(
+                &[(name, if on { INK } else { WHITE })],
+                x + 27.,
+                y + 11.,
+                0.9,
+                0.,
+            );
+        }
     }
     let hints = if l.device == Device::Keyboard {
         [
@@ -248,7 +266,7 @@ pub(super) fn compose(out: &mut Vec<u8>, src: &[u8], l: Layout, sw: u32, sh: u32
             (" Fine", MUTED),
         ]
     };
-    c.text(&hints, 214., 497., 0.76, 0.);
+    c.text(&hints, 214., 550., 0.76, 0.);
     if let Some((x, y)) = l.pointer {
         let (x, y) = (x as f32, y as f32);
         c.rrect((x - 5., y - 5.), (x + 5., y + 5.), 5., INK, 1., None);
@@ -341,6 +359,10 @@ pub(super) fn interact(l: &mut Layout, drag: &mut Option<i32>, down: bool, press
             l.focus = 6;
             l.tracking = x >= 325;
         }
+        if (268..382).contains(&x) && (494..529).contains(&y) {
+            l.focus = 7;
+            l.knots = x >= 325;
+        }
         if (140..382).contains(&x) && (384..420).contains(&y) {
             l.focus = 5;
             l.position(x >= 261);
@@ -354,19 +376,19 @@ pub(super) fn interact(l: &mut Layout, drag: &mut Option<i32>, down: bool, press
             }
         }
         if (504..774).contains(&x) && (92..128).contains(&y) {
-            l.focus = 7;
+            l.focus = 8;
             l.slot = ((x - 504) / 92) as usize;
         }
         if (432..781).contains(&x) {
             for i in 0..3 {
                 if (y - 180 - 60 * i).abs() <= 15 {
-                    l.focus = i + 8;
+                    l.focus = i + 9;
                     *drag = Some(i + 3);
                 }
             }
         }
         if (444..768).contains(&x) && (330..366).contains(&y) {
-            l.focus = 11;
+            l.focus = 12;
             l.reset_colors();
         }
     }
@@ -390,14 +412,14 @@ fn editor_settings() {
         (l.x, l.y, l.zoom, l.style == 1, l.mph),
         (120, 870, 125, false, false)
     );
-    assert_eq!(l.speed(27.77778), 100);
+    assert_eq!(l.speed(27.77778, None), 100);
     let mut drag = None;
     for xy in [(235, 105), (321, 160), (52, 240)] {
         l.pointer = Some(xy);
         interact(&mut l, &mut drag, true, true);
     }
     assert!(l.style == 1 && l.mph);
-    assert_eq!(l.speed(27.77778), 62);
+    assert_eq!(l.speed(27.77778, None), 62);
     assert_eq!(l.zoom, 50);
     l.pointer = Some((490, 240));
     interact(&mut l, &mut drag, true, false);
@@ -407,6 +429,11 @@ fn editor_settings() {
         interact(&mut l, &mut drag, true, true);
     }
     assert_eq!((l.x, l.y), (500, 1000));
+    for (x, on) in [(350, true), (290, false), (350, true)] {
+        l.pointer = Some((x, 510));
+        interact(&mut l, &mut drag, true, true);
+        assert_eq!((l.focus, l.knots, l.tracking), (7, on, true));
+    }
     l.pointer = None;
     l.focus = 0;
     assert_eq!(Layout::parse(&l.encode()), l);
@@ -435,6 +462,7 @@ fn editor_preview() {
         0.89,
         "KM/H",
         &l.palette(),
+        Gauges::All,
     );
     let mut out = vec![];
     let (w, h) = compose(&mut out, &small, l, 1600, 900);
@@ -458,7 +486,7 @@ fn editor_preview() {
         shown.push(out);
     }
     let mut pixels = vec![];
-    for y in 0..530 {
+    for y in 0..585 {
         pixels.extend_from_slice(&shown[2][(y * 1600) * 4..(y * 1600 + 820) * 4]);
     }
     for p in pixels.chunks_exact_mut(4) {
@@ -500,6 +528,10 @@ fn keyboard_cycle() {
     l.select(false);
     assert_eq!(l.focus, 7);
     l.adjust(1, false);
+    assert!(l.knots);
+    l.select(false);
+    assert_eq!(l.focus, 8);
+    l.adjust(1, false);
     assert_eq!(l.slot, 1);
     let own = l.color();
     l.select(false);
@@ -514,13 +546,13 @@ fn keyboard_cycle() {
     }
     assert_eq!(l.color().2, DARKEST);
     l.select(false);
-    assert_eq!(l.focus, 11);
+    assert_eq!(l.focus, 12);
     l.adjust(1, false);
     assert_eq!(l.color(), own);
     l.select(false);
     assert_eq!(l.focus, 0);
     l.select(true);
-    assert_eq!(l.focus, 11);
+    assert_eq!(l.focus, 12);
 }
 
 #[test]
@@ -537,8 +569,8 @@ fn mouse_colors() {
         interact(l, &mut drag, false, false);
     };
     click(&mut l, 640, 110);
-    assert_eq!((l.focus, l.slot), (7, 1));
-    for (y, focus) in [(180, 8), (240, 9), (300, 10)] {
+    assert_eq!((l.focus, l.slot), (8, 1));
+    for (y, focus) in [(180, 9), (240, 10), (300, 11)] {
         click(&mut l, 768, y);
         assert_eq!(l.focus, focus);
     }

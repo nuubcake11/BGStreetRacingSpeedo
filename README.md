@@ -16,7 +16,7 @@ A customizable speedometer for **GTA VI on LARP 1.0.2.1**. Choose a dial, switch
 1. Open **Releases** on this repository and download **bgstreesracingspeedo-0.1.1.zip**. Choose the release asset containing the DLL. GitHub's automatic source archives contain the code.
 2. Close the game. Move any previous `villain_fpv.dll` or `StreetSpeedo.dll` outside the mods folder to avoid duplicate overlays.
 3. Extract `mods/bgstreesracingspeedo.dll` into `Larp/mods/`. Enable it in the launcher if required.
-4. Start the game and enter a car. Press **F6** to customize the display and press it again to save.
+4. Start the game and enter a vehicle. Press **F6** to customize the display and press it again to save.
 
 **Upgrading?** Replace the DLL and keep `bgstreesracingspeedo.ini` beside it. To uninstall, close the game and remove the DLL.
 
@@ -80,6 +80,8 @@ The **Colors** panel in the editor recolors the selected style. Each style keeps
 ## Reading the gauges
 
 - **Speed, gear, RPM and nitrous** use vehicle telemetry.
+- **Boats and aircraft** show speed and RPM only. **Bicycles and kayaks** show speed only, as does any boat or aircraft without engine data. Road vehicles show every gauge.
+- **Boat/aircraft knots** is off by default. Turn it on in the editor to show speed in knots (KTS) in boats, kayaks and aircraft. Other vehicles keep your km/h or mph setting.
 - **Boost** is simulated on a 0–1 scale. It follows throttle input until you press W, then follows W until you switch vehicles. At full throttle, upshifts briefly drop boost to about 56%. Boost recovers faster as RPM rises.
 - **Tracking control icon** is an optional amber wheelspin warning available on all four styles. It flashes when a driven wheel slips under throttle below 60 km/h. It requires wheel telemetry and does not change vehicle handling.
 
@@ -102,7 +104,7 @@ TrueKeys uses F6 to release the cursor and suspend gameplay keys and clicks. Res
 
 **The overlay is missing**
 
-Check the DLL path and launcher settings, enter a road vehicle, then try **Shift + F9** with the editor closed. Check `bgstreesracingspeedo.log` beside the DLL for startup errors.
+Check the DLL path and launcher settings, enter a vehicle, then try **Shift + F9** with the editor closed. Check `bgstreesracingspeedo.log` beside the DLL for startup errors.
 
 **Compatibility**
 

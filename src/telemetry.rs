@@ -46,6 +46,82 @@ const ENTITY_TYPE_PED: u8 = 3;
 const MODEL_TYPE_MASK: u8 = 0x07;
 const MODEL_TYPE_VEHICLE: u8 = 5;
 const VEH_MODEL_TYPE_OFF: u64 = 0x1dc;
+// Vehicle types from Villain-FPV 1.5.2 drivecam. Cars are 0, quads 2 and motorcycles 7.
+const VEH_TYPE_PLANE: u32 = 1;
+const VEH_TYPE_HELI: u32 = 5;
+const VEH_TYPE_BLIMP: u32 = 6;
+const VEH_TYPE_BICYCLE: u32 = 8;
+const VEH_TYPE_BOAT: u32 = 9;
+const VEH_TYPE_KAYAK: u32 = 10;
+const VEH_TYPE_WATERCRAFT_ALT: u32 = 11;
+
+/// The gauges that mean something in a vehicle.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Gauges {
+    /// Road vehicles: everything.
+    All,
+    /// Boats and aircraft: speed and RPM.
+    Engine,
+    /// Bicycles, kayaks and anything without engine data: speed.
+    Speed,
+}
+impl Gauges {
+    /// An unknown type counts as a road vehicle.
+    fn of(kind: Option<u32>, engine: bool) -> Self {
+        match kind {
+            Some(VEH_TYPE_BICYCLE | VEH_TYPE_KAYAK) => Self::Speed,
+            Some(
+                VEH_TYPE_PLANE
+                | VEH_TYPE_HELI
+                | VEH_TYPE_BLIMP
+                | VEH_TYPE_BOAT
+                | VEH_TYPE_WATERCRAFT_ALT,
+            ) => {
+                if engine {
+                    Self::Engine
+                } else {
+                    Self::Speed
+                }
+            }
+            _ => Self::All,
+        }
+    }
+    pub fn rpm(self) -> bool {
+        self != Self::Speed
+    }
+    /// Gear, boost, nitrous and the wheelspin light.
+    pub fn road(self) -> bool {
+        self == Self::All
+    }
+}
+/// Boats, kayaks and aircraft, whose speed is commonly given in knots.
+pub fn sails_or_flies(kind: Option<u32>) -> bool {
+    matches!(
+        kind,
+        Some(
+            VEH_TYPE_PLANE
+                | VEH_TYPE_HELI
+                | VEH_TYPE_BLIMP
+                | VEH_TYPE_BOAT
+                | VEH_TYPE_KAYAK
+                | VEH_TYPE_WATERCRAFT_ALT
+        )
+    )
+}
+#[test]
+fn gauges_by_type() {
+    for kind in [None, Some(0), Some(2), Some(7), Some(99)] {
+        assert_eq!(Gauges::of(kind, true), Gauges::All);
+        assert_eq!(Gauges::of(kind, false), Gauges::All);
+    }
+    for kind in [1, 5, 6, 9, 11] {
+        assert_eq!(Gauges::of(Some(kind), true), Gauges::Engine);
+        assert_eq!(Gauges::of(Some(kind), false), Gauges::Speed);
+    }
+    for kind in [8, 10] {
+        assert_eq!(Gauges::of(Some(kind), true), Gauges::Speed);
+    }
+}
 pub fn ptr_ok(at: u64) -> bool {
     at >= 0x1_0000 && (at >> 47) == 0 && (at & 3) == 0
 }
@@ -180,16 +256,24 @@ unsafe fn vehicle_type(veh: u64) -> Option<u32> {
         read::<u32>(model_info + VEH_MODEL_TYPE_OFF)
     }
 }
-pub fn instruments(base: usize) -> Option<(u32, String, f32, f32, u64)> {
+pub struct Instruments {
+    pub id: u32,
+    pub gear: String,
+    pub rpm: f32,
+    pub gas: f32,
+    pub veh: u64,
+    pub kind: Option<u32>,
+    pub show: Gauges,
+}
+pub fn instruments(base: usize) -> Option<Instruments> {
     unsafe {
         let ped = global::<u64>(base, LOCAL_PLAYER)?;
         if !ptr_ok(ped) || read::<u8>(ped + 0x30)? != ENTITY_TYPE_PED {
             return None;
         }
         let veh = vehicle_ped_is_in(base, read(ped + 0x9c)?)?;
-        if matches!(vehicle_type(veh), Some(1 | 5 | 6 | 8..=11)) {
-            return None;
-        }
+        let kind = vehicle_type(veh);
+        let mut engines = false;
         let id = read(veh + 0x9c)?;
         let mut rpm = 0.;
         let mut gas = 0.;
@@ -201,6 +285,7 @@ pub fn instruments(base: usize) -> Option<(u32, String, f32, f32, u64)> {
             if read::<u32>(p + POWER_ENGINE_COUNT_OFF).unwrap_or(0) > 0
                 && let Some(engine) = read::<u64>(p + POWER_ENGINES_OFF).filter(|p| ptr_ok(*p))
             {
+                engines = true;
                 rpm = read::<f32>(engine + ENGINE_SPEED_OFF)
                     .filter(|v| v.is_finite())
                     .unwrap_or(0.)
@@ -224,7 +309,15 @@ pub fn instruments(base: usize) -> Option<(u32, String, f32, f32, u64)> {
                 };
             }
         }
-        Some((id, gear, rpm.clamp(0., 10000.), gas.clamp(0., 1.), veh))
+        Some(Instruments {
+            id,
+            gear,
+            rpm: rpm.clamp(0., 10000.),
+            gas: gas.clamp(0., 1.),
+            veh,
+            kind,
+            show: Gauges::of(kind, engines),
+        })
     }
 }
 
